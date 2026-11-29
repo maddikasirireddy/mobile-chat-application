@@ -293,3 +293,13 @@ The Messenger application deliberately adopts a **hybrid network architecture** 
    - Since Expo SDK 51/52+, remote Firebase notifications require native credentials and must be tested using an **EAS Development Build** or standalone APK (`eas build --profile preview`). In standard Expo Go, device permissions can be tested, but remote FCM push tokens require the EAS build.
 3. **Local Wi-Fi Firewalls:**
    - Some university or public Wi-Fi networks block client-to-client communication between laptops and phones. If your phone cannot connect to your laptop's IP, connect both devices to a mobile hotspot.
+
+## 10. Final Android APK Release
+- **Application version:** 1.0.0
+- **Platform:** Android
+- **Build profile:** preview
+- **Build status:** Successfully completed
+- **Application source commit:** 97c23b4ce2790610b30ab935314154d924300d77
+- **Google Drive APK:** https://drive.google.com/file/d/1SLWOiubT1urMi20_Y3fGYK3ymLvX-yt5/view?usp=sharing
+- **EAS build URL:** https://expo.dev/accounts/sirireddym/projects/messenger/builds/8cc743a3-e39f-48ee-b08c-a305aecb3475
+
