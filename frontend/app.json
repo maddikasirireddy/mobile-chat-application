@@ -48,7 +48,15 @@
           "sounds": []
         }
       ],
-      "expo-font"
+      "expo-font",
+    [
+      "expo-build-properties",
+      {
+        "android": {
+          "usesCleartextTraffic": true
+        }
+      }
+    ]
     ],
     "web": {
       "favicon": "./assets/favicon.png"
