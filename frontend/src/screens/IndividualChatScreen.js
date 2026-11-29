@@ -57,6 +57,7 @@ export default function IndividualChatScreen({ route, navigation }) {
   const [isUploading, setIsUploading] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [isKeyboardVisible, setKeyboardVisible] = useState(false);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [pendingImageUri, setPendingImageUri] = useState(null);
 
   const socketRef = useRef(null);
@@ -82,21 +83,31 @@ export default function IndividualChatScreen({ route, navigation }) {
     };
   }, [chatId]);
 
-  // Track keyboard visibility to adjust layout dynamically
+  // Track keyboard events dynamically across iOS and Android
   useEffect(() => {
+    const onKeyboardShow = (event) => {
+      const kh = event?.endCoordinates?.height || 0;
+      setKeyboardHeight(kh);
+      setKeyboardVisible(true);
+      setTimeout(() => {
+        listRef.current?.scrollToEnd({ animated: true });
+      }, 80);
+    };
+
+    const onKeyboardHide = () => {
+      setKeyboardHeight(0);
+      setKeyboardVisible(false);
+    };
+
     const showSub = Keyboard.addListener(
       Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow",
-      () => {
-        setKeyboardVisible(true);
-        setTimeout(() => {
-          listRef.current?.scrollToEnd({ animated: true });
-        }, 100);
-      }
+      onKeyboardShow
     );
     const hideSub = Keyboard.addListener(
       Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide",
-      () => setKeyboardVisible(false)
+      onKeyboardHide
     );
+
     return () => {
       showSub.remove();
       hideSub.remove();
@@ -601,12 +612,8 @@ export default function IndividualChatScreen({ route, navigation }) {
     });
   };
 
-  return (
-    <KeyboardAvoidingView
-      style={styles.container}
-      behavior={Platform.OS === "ios" ? "padding" : "height"}
-      keyboardVerticalOffset={Platform.OS === "ios" ? headerHeight : 0}
-    >
+  const chatContent = (
+    <>
       {/* Uploading Status Banner */}
       {isUploading && (
         <View style={styles.uploadingBanner}>
@@ -626,6 +633,7 @@ export default function IndividualChatScreen({ route, navigation }) {
         )}
         contentContainerStyle={styles.listContent}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
         onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
         onLayout={() => listRef.current?.scrollToEnd({ animated: false })}
         ListEmptyComponent={
@@ -655,6 +663,26 @@ export default function IndividualChatScreen({ route, navigation }) {
         isSending={isUploading}
         bottomInset={isKeyboardVisible ? 0 : insets.bottom}
       />
+    </>
+  );
+
+  return (
+    <View style={styles.outerContainer}>
+      {Platform.OS === "ios" ? (
+        <KeyboardAvoidingView
+          style={styles.container}
+          behavior="padding"
+          keyboardVerticalOffset={headerHeight}
+        >
+          {chatContent}
+        </KeyboardAvoidingView>
+      ) : (
+        <View
+          style={[styles.container, { paddingBottom: keyboardHeight }]}
+        >
+          {chatContent}
+        </View>
+      )}
 
       {/* Gallery Image Attachment Preview Modal */}
       {pendingImageUri && (
@@ -713,11 +741,15 @@ export default function IndividualChatScreen({ route, navigation }) {
           </SafeAreaView>
         </Modal>
       )}
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  outerContainer: {
+    flex: 1,
+    backgroundColor: "#f8fafc",
+  },
   container: {
     flex: 1,
     backgroundColor: "#f8fafc",
