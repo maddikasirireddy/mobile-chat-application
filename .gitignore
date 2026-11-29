@@ -1,27 +1,44 @@
 # Node dependencies
 node_modules/
+*/node_modules/
 
 # Reference repositories (cloned during Phase 1 inspection)
 references/
 
-# Local databases & uploads
+# Local databases
 backend/*.db
 backend/*.db-wal
 backend/*.db-shm
+*.db
+*.db-journal
+
+# Runtime uploaded images
 backend/uploads/*
 !backend/uploads/.gitkeep
+uploads/*
 
-# Expo & Native build files
+# Expo & Native build files and artifacts
+.expo/
 frontend/.expo/
+dist/
 frontend/dist/
 frontend/ios/
 frontend/android/
+*.hbc
 
-# Environment files and credentials
+# Environment files, Firebase keys and private credentials
 .env
+.env.*
+!.env.example
 *.local
 google-services.json
 GoogleService-Info.plist
+*service-account*.json
+*firebase*.json
+*.pem
+*.key
 
-# OS files
+# Logs and OS files
+*.log
 .DS_Store
+Thumbs.db

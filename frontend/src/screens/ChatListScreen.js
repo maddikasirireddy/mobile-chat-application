@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   RefreshControl,
   Pressable,
+  AppState,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import ChatItem from "../components/ChatItem";
@@ -55,13 +56,21 @@ export default function ChatListScreen({ navigation }) {
     }
   }, []);
 
-  // Fetch when screen mounts or comes into focus
+  // Fetch when screen mounts, comes into focus, or returns from background
   useEffect(() => {
     loadChats();
     const unsubscribe = navigation.addListener("focus", () => {
       loadChats();
     });
-    return unsubscribe;
+    const sub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        loadChats();
+      }
+    });
+    return () => {
+      unsubscribe();
+      sub.remove();
+    };
   }, [navigation, loadChats]);
 
   // Search filter

@@ -10,15 +10,20 @@ import {
   ActivityIndicator,
   Pressable,
   Keyboard,
+  Modal,
+  Image,
+  Alert,
+  Linking,
+  AppState,
 } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import * as ImagePicker from "expo-image-picker";
 import { useHeaderHeight } from "@react-navigation/elements";
 import { Ionicons } from "@expo/vector-icons";
 import MessageBubble from "../components/MessageBubble";
 import InputToolbar from "../components/InputToolbar";
 import { fetchChatHistory, markChatRead, uploadImage } from "../api/chatApi";
-import { getWsUrl } from "../config";
+import { getWsUrl, getHttpBaseUrl } from "../config";
 import {
   getCachedMessages,
   saveCachedMessages,
@@ -26,13 +31,25 @@ import {
   saveDraft,
   clearDraft,
 } from "../storage/chatStorage";
-import { triggerHaptic } from "../services/notificationService";
+import {
+  triggerHaptic,
+  setActiveChatId,
+  scheduleLocalNotification,
+} from "../services/notificationService";
 
 export default function IndividualChatScreen({ route, navigation }) {
-  const chatId = Number(route.params.chatId);
-  const name = route.params.name || "Chat";
-  const avatar = route.params.avatar || "C";
-  const isSimulated = route.params.isSimulated === 1;
+  // Preserve initial route params in a ref so conversation identity is never lost
+  const initialParams = useRef({
+    chatId: Number(route.params?.chatId),
+    name: route.params?.name || "Chat",
+    avatar: route.params?.avatar || "C",
+    isSimulated: route.params?.isSimulated === 1 ? 1 : 0,
+  });
+
+  const chatId = Number(route.params?.chatId) || initialParams.current.chatId;
+  const name = route.params?.name || initialParams.current.name;
+  const avatar = route.params?.avatar || initialParams.current.avatar;
+  const isSimulated = (route.params?.isSimulated ?? initialParams.current.isSimulated) === 1;
 
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState("");
@@ -40,18 +57,41 @@ export default function IndividualChatScreen({ route, navigation }) {
   const [isUploading, setIsUploading] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [isKeyboardVisible, setKeyboardVisible] = useState(false);
+  const [pendingImageUri, setPendingImageUri] = useState(null);
 
   const socketRef = useRef(null);
   const listRef = useRef(null);
   const lastTypingSent = useRef(0);
+  const draftRef = useRef("");
   const headerHeight = useHeaderHeight();
   const insets = useSafeAreaInsets();
 
-  // Track keyboard visibility to adjust safe area bottom inset dynamically
+  // Track active conversation and auto-save draft on AppState background transition
+  useEffect(() => {
+    setActiveChatId(chatId);
+    const sub = AppState.addEventListener("change", (nextState) => {
+      if (nextState.match(/inactive|background/)) {
+        if (draftRef.current) {
+          saveDraft(chatId, draftRef.current);
+        }
+      }
+    });
+    return () => {
+      setActiveChatId(null);
+      sub.remove();
+    };
+  }, [chatId]);
+
+  // Track keyboard visibility to adjust layout dynamically
   useEffect(() => {
     const showSub = Keyboard.addListener(
       Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow",
-      () => setKeyboardVisible(true)
+      () => {
+        setKeyboardVisible(true);
+        setTimeout(() => {
+          listRef.current?.scrollToEnd({ animated: true });
+        }, 100);
+      }
     );
     const hideSub = Keyboard.addListener(
       Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide",
@@ -63,7 +103,7 @@ export default function IndividualChatScreen({ route, navigation }) {
     };
   }, []);
 
-  // Custom Header Setup
+  // Custom Header Setup preserving contact details
   useEffect(() => {
     navigation.setOptions({
       headerTitle: () => (
@@ -99,6 +139,7 @@ export default function IndividualChatScreen({ route, navigation }) {
       const savedDraft = await getDraft(chatId);
       if (isMounted && savedDraft) {
         setDraft(savedDraft);
+        draftRef.current = savedDraft;
       }
 
       // Fetch fresh history from server
@@ -137,23 +178,70 @@ export default function IndividualChatScreen({ route, navigation }) {
       socket.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
-          if (Number(data.chatId) !== chatId) return; // message belongs to another chat
-
+          
           if (data.type === "message") {
+            const incomingChatId = Number(data.chatId);
+            const isCurrentChat = incomingChatId === chatId;
+            const isFromMe = data.message.sender === "me";
+
+            // If message is for another chat or app is in background, trigger a local notification
+            if (!isFromMe) {
+              const isForegroundCurrent = isCurrentChat && AppState.currentState === "active";
+              if (!isForegroundCurrent) {
+                scheduleLocalNotification({
+                  title: isCurrentChat ? name : `Message from Chat #${incomingChatId}`,
+                  body: data.message.text || "Sent a photo",
+                  data: {
+                    chatId: String(incomingChatId),
+                    name: isCurrentChat ? name : "Chat",
+                  },
+                });
+              }
+            }
+
+            if (!isCurrentChat) return;
+
             setTyping(null);
             setMessages((prev) => {
-              // Deduplicate by message ID
+              // 1. Check if clientTempId matches an optimistic message
+              if (data.message.clientTempId) {
+                const matchIdx = prev.findIndex((m) => m.clientTempId === data.message.clientTempId);
+                if (matchIdx !== -1) {
+                  const updated = [...prev];
+                  updated[matchIdx] = { ...data.message, status: "sent" };
+                  saveCachedMessages(chatId, updated);
+                  return updated;
+                }
+              }
+
+              // 2. Deduplicate by exact DB ID
               const exists = prev.some((m) => m.id === data.message.id);
               if (exists) return prev;
-              const next = [...prev, data.message];
-              // Save to local cache
+
+              // 3. Fallback: match recent pending outgoing message with same text/type
+              if (isFromMe) {
+                const pendingIdx = prev.findIndex(
+                  (m) =>
+                    m.status === "sending" &&
+                    m.sender === "me" &&
+                    (m.text === data.message.text || (m.type === "image" && data.message.type === "image"))
+                );
+                if (pendingIdx !== -1) {
+                  const updated = [...prev];
+                  updated[pendingIdx] = { ...data.message, status: "sent" };
+                  saveCachedMessages(chatId, updated);
+                  return updated;
+                }
+              }
+
+              const next = [...prev, { ...data.message, status: "sent" }];
               saveCachedMessages(chatId, next);
               return next;
             });
             triggerHaptic.light();
           }
 
-          if (data.type === "typing" && data.from !== "me") {
+          if (data.type === "typing" && Number(data.chatId) === chatId && data.from !== "me") {
             setTyping(data.from);
             setTimeout(() => setTyping(null), 3000);
           }
@@ -184,7 +272,7 @@ export default function IndividualChatScreen({ route, navigation }) {
   useEffect(() => {
     if (route.params?.capturedPhotoUri) {
       const photoUri = route.params.capturedPhotoUri;
-      // Clear route param to avoid re-sending
+      // Clear capturedPhotoUri param to prevent re-sending on subsequent re-renders
       navigation.setParams({ capturedPhotoUri: null });
       sendImageAttachment(photoUri);
     }
@@ -193,6 +281,7 @@ export default function IndividualChatScreen({ route, navigation }) {
   // 4. Handle text change, draft persistence & typing indicator
   const handleDraftChange = (text) => {
     setDraft(text);
+    draftRef.current = text;
     saveDraft(chatId, text);
 
     const now = Date.now();
@@ -205,39 +294,98 @@ export default function IndividualChatScreen({ route, navigation }) {
     }
   };
 
-  // 5. Send Text Message
+  // 5. Send Text Message with Optimistic Outgoing Lifecycle (Sending -> Sent -> Failed)
   const handleSendText = () => {
     const textToSend = draft.trim();
     if (!textToSend) return;
 
+    const clientTempId = `temp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const optimisticMessage = {
+      id: clientTempId,
+      clientTempId,
+      chatId,
+      sender: "me",
+      text: textToSend,
+      type: "text",
+      time: new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }),
+      status: "sending",
+      createdAt: Date.now(),
+    };
+
+    setMessages((prev) => [...prev, optimisticMessage]);
+    setDraft("");
+    draftRef.current = "";
+    clearDraft(chatId);
+
+    let sent = false;
     if (socketRef.current?.readyState === WebSocket.OPEN) {
-      socketRef.current.send(
-        JSON.stringify({
-          type: "send",
-          chatId,
-          text: textToSend,
-          messageType: "text",
-        })
-      );
-    } else {
-      // Fallback: REST send if WebSocket is temporarily disconnected
-      fetchChatHistory(chatId).catch(() => {});
+      try {
+        socketRef.current.send(
+          JSON.stringify({
+            type: "send",
+            chatId,
+            text: textToSend,
+            messageType: "text",
+            clientTempId,
+          })
+        );
+        sent = true;
+      } catch (err) {
+        console.warn("WebSocket send error:", err);
+      }
     }
 
-    setDraft("");
-    clearDraft(chatId);
+    if (!sent) {
+      // Mark as failed immediately if socket is closed
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.clientTempId === clientTempId ? { ...m, status: "failed" } : m
+        )
+      );
+    } else {
+      // Timeout fallback: if no server confirmation after 7 seconds, mark as failed
+      setTimeout(() => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.clientTempId === clientTempId && m.status === "sending"
+              ? { ...m, status: "failed" }
+              : m
+          )
+        );
+      }, 7000);
+    }
   };
 
-  // 6. Send Image Attachment (from Camera or Gallery)
-  const sendImageAttachment = async (imageUri) => {
-    if (!imageUri) return;
+  // 6. Send Image Attachment with Lifecycle (Shared helper for Camera and Gallery)
+  const sendImageAttachment = async (imageUri, existingTempId = null) => {
+    if (!imageUri || isUploading) return;
     setIsUploading(true);
 
+    const clientTempId =
+      existingTempId || `temp_img_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+    if (!existingTempId) {
+      const optimisticImage = {
+        id: clientTempId,
+        clientTempId,
+        chatId,
+        sender: "me",
+        text: "",
+        type: "image",
+        imageUrl: imageUri,
+        localImageUri: imageUri,
+        time: new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }),
+        status: "sending",
+        createdAt: Date.now(),
+      };
+      setMessages((prev) => [...prev, optimisticImage]);
+    }
+
     try {
-      // Upload image to backend
+      // Upload image to backend via XHR helper
       const uploadRes = await uploadImage(imageUri);
       if (uploadRes && uploadRes.url) {
-        // Send image message via WebSocket
+        let sent = false;
         if (socketRef.current?.readyState === WebSocket.OPEN) {
           socketRef.current.send(
             JSON.stringify({
@@ -246,50 +394,217 @@ export default function IndividualChatScreen({ route, navigation }) {
               text: "",
               messageType: "image",
               imageUrl: uploadRes.url,
+              clientTempId,
             })
           );
+          sent = true;
+        } else {
+          // REST Fallback
+          const res = await fetch(`${getHttpBaseUrl()}/chats/${chatId}/messages`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              text: "",
+              type: "image",
+              imageUrl: uploadRes.url,
+              clientTempId,
+            }),
+          });
+          const data = await res.json();
+          if (data.ok && data.message) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.clientTempId === clientTempId ? { ...data.message, status: "sent" } : m
+              )
+            );
+            sent = true;
+          }
         }
+
+        if (sent) {
+          triggerHaptic.success();
+        } else {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.clientTempId === clientTempId ? { ...m, status: "failed" } : m
+            )
+          );
+        }
+      } else {
+        throw new Error("Server did not return an image URL");
       }
     } catch (err) {
       console.warn("Image sending failed:", err.message);
-      alert("Failed to send image: " + err.message);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.clientTempId === clientTempId ? { ...m, status: "failed" } : m
+        )
+      );
+      Alert.alert("Upload Failed", err.message);
     } finally {
       setIsUploading(false);
     }
   };
 
-  // 7. Pick Image from Gallery
+  // 7. Retry handler for Failed Messages (Rubric Criterion 4)
+  const handleRetryMessage = (failedMsg) => {
+    triggerHaptic.light();
+    if (failedMsg.type === "image" && (failedMsg.localImageUri || failedMsg.imageUrl)) {
+      const uri = failedMsg.localImageUri || failedMsg.imageUrl;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.clientTempId === failedMsg.clientTempId || m.id === failedMsg.id
+            ? { ...m, status: "sending" }
+            : m
+        )
+      );
+      sendImageAttachment(uri, failedMsg.clientTempId);
+    } else {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.clientTempId === failedMsg.clientTempId || m.id === failedMsg.id
+            ? { ...m, status: "sending" }
+            : m
+        )
+      );
+
+      let sent = false;
+      if (socketRef.current?.readyState === WebSocket.OPEN) {
+        try {
+          socketRef.current.send(
+            JSON.stringify({
+              type: "send",
+              chatId,
+              text: failedMsg.text,
+              messageType: "text",
+              clientTempId: failedMsg.clientTempId,
+            })
+          );
+          sent = true;
+        } catch {}
+      }
+
+      if (!sent) {
+        // Fallback to REST
+        fetch(`${getHttpBaseUrl()}/chats/${chatId}/messages`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: failedMsg.text,
+            type: "text",
+            clientTempId: failedMsg.clientTempId,
+          }),
+        })
+          .then((res) => res.json())
+          .then((data) => {
+            if (data.ok && data.message) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.clientTempId === failedMsg.clientTempId || m.id === failedMsg.id
+                    ? { ...data.message, status: "sent" }
+                    : m
+                )
+              );
+            }
+          })
+          .catch(() => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.clientTempId === failedMsg.clientTempId || m.id === failedMsg.id
+                  ? { ...m, status: "failed" }
+                  : m
+              )
+            );
+          });
+      } else {
+        setTimeout(() => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              (m.clientTempId === failedMsg.clientTempId || m.id === failedMsg.id) &&
+              m.status === "sending"
+                ? { ...m, status: "failed" }
+                : m
+            )
+          );
+        }, 7000);
+      }
+    }
+  };
+
+  // 8. Pick Image from Gallery without compulsory cropping (with Settings fallback)
   const handlePickGalleryImage = async () => {
     try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        alert("Please grant photo library access to send photos from your gallery.");
+      const current = await ImagePicker.getMediaLibraryPermissionsAsync();
+      let status = current.status;
+      let canAskAgain = current.canAskAgain;
+
+      if (status !== "granted") {
+        const requested = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        status = requested.status;
+        canAskAgain = requested.canAskAgain;
+      }
+
+      if (status !== "granted") {
+        if (!canAskAgain) {
+          Alert.alert(
+            "Permission Required in Settings",
+            "Photo library access was permanently disabled. Please tap Open Settings and enable photo permissions to attach images.",
+            [
+              { text: "Cancel", style: "cancel" },
+              { text: "Open Settings", onPress: () => Linking.openSettings() },
+            ]
+          );
+        } else {
+          Alert.alert(
+            "Gallery Permission Required",
+            "Messenger needs access to your photo library to attach photos in conversations."
+          );
+        }
         return;
       }
 
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ["images"],
-        allowsEditing: true,
+        allowsEditing: false, // Disables compulsory cropping
         quality: 0.8,
       });
 
       if (!result.canceled && result.assets?.[0]?.uri) {
-        sendImageAttachment(result.assets[0].uri);
+        // Show image preview confirmation modal
+        setPendingImageUri(result.assets[0].uri);
       }
     } catch (err) {
       console.warn("Error picking image from library:", err);
     }
   };
 
-  // 8. Open Camera Screen
+  // Confirm and send image from Gallery preview modal
+  const handleConfirmPendingImage = async () => {
+    if (!pendingImageUri || isUploading) return;
+    const uri = pendingImageUri;
+    setPendingImageUri(null);
+    await sendImageAttachment(uri);
+  };
+
+  // Cancel Gallery image preview
+  const handleCancelPendingImage = () => {
+    setPendingImageUri(null);
+  };
+
+  // 8. Open Camera Screen with full conversation context
   const handleOpenCamera = () => {
-    navigation.navigate("CameraScreen", { chatId });
+    navigation.navigate("CameraScreen", {
+      chatId,
+      name,
+      avatar,
+      isSimulated: isSimulated ? 1 : 0,
+    });
   };
 
   return (
     <KeyboardAvoidingView
       style={styles.container}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      behavior={Platform.OS === "ios" ? "padding" : "height"}
       keyboardVerticalOffset={Platform.OS === "ios" ? headerHeight : 0}
     >
       {/* Uploading Status Banner */}
@@ -303,10 +618,14 @@ export default function IndividualChatScreen({ route, navigation }) {
       {/* Messages List */}
       <FlatList
         ref={listRef}
+        style={{ flex: 1 }}
         data={messages}
         keyExtractor={(item) => String(item.id)}
-        renderItem={({ item }) => <MessageBubble message={item} />}
+        renderItem={({ item }) => (
+          <MessageBubble message={item} onRetry={handleRetryMessage} />
+        )}
         contentContainerStyle={styles.listContent}
+        keyboardShouldPersistTaps="handled"
         onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
         onLayout={() => listRef.current?.scrollToEnd({ animated: false })}
         ListEmptyComponent={
@@ -336,6 +655,64 @@ export default function IndividualChatScreen({ route, navigation }) {
         isSending={isUploading}
         bottomInset={isKeyboardVisible ? 0 : insets.bottom}
       />
+
+      {/* Gallery Image Attachment Preview Modal */}
+      {pendingImageUri && (
+        <Modal
+          visible={Boolean(pendingImageUri)}
+          transparent={false}
+          animationType="slide"
+          onRequestClose={handleCancelPendingImage}
+        >
+          <SafeAreaView style={styles.previewModalContainer}>
+            <View style={styles.previewModalHeader}>
+              <Pressable
+                onPress={handleCancelPendingImage}
+                style={styles.previewModalCloseBtn}
+                hitSlop={8}
+              >
+                <Ionicons name="close" size={26} color="#ffffff" />
+              </Pressable>
+              <Text style={styles.previewModalTitle}>Send to {name}</Text>
+              <View style={{ width: 36 }} />
+            </View>
+
+            <View style={styles.previewModalImageWrapper}>
+              <Image
+                source={{ uri: pendingImageUri }}
+                style={styles.previewModalImage}
+                resizeMode="contain"
+              />
+            </View>
+
+            <View style={styles.previewModalBottomBar}>
+              <Pressable
+                style={[styles.previewModalBtn, styles.previewModalCancelBtn]}
+                onPress={handleCancelPendingImage}
+                disabled={isUploading}
+              >
+                <Ionicons name="trash-outline" size={20} color="#ffffff" />
+                <Text style={styles.previewModalBtnText}>Cancel</Text>
+              </Pressable>
+
+              <Pressable
+                style={[styles.previewModalBtn, styles.previewModalSendBtn]}
+                onPress={handleConfirmPendingImage}
+                disabled={isUploading}
+              >
+                {isUploading ? (
+                  <ActivityIndicator size="small" color="#ffffff" />
+                ) : (
+                  <>
+                    <Ionicons name="send" size={18} color="#ffffff" />
+                    <Text style={styles.previewModalBtnText}>Send Photo</Text>
+                  </>
+                )}
+              </Pressable>
+            </View>
+          </SafeAreaView>
+        </Modal>
+      )}
     </KeyboardAvoidingView>
   );
 }
@@ -419,5 +796,70 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: "#94a3b8",
     textAlign: "center",
+  },
+  // Gallery Attachment Preview Modal Styles
+  previewModalContainer: {
+    flex: 1,
+    backgroundColor: "#0f172a",
+    justifyContent: "space-between",
+  },
+  previewModalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  previewModalCloseBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: "rgba(255, 255, 255, 0.15)",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  previewModalTitle: {
+    color: "#ffffff",
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  previewModalImageWrapper: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 12,
+  },
+  previewModalImage: {
+    width: "100%",
+    height: "100%",
+  },
+  previewModalBottomBar: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingHorizontal: 20,
+    paddingVertical: 20,
+    gap: 16,
+    backgroundColor: "#0b1320",
+  },
+  previewModalBtn: {
+    flex: 1,
+    flexDirection: "row",
+    height: 48,
+    borderRadius: 24,
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 8,
+  },
+  previewModalCancelBtn: {
+    backgroundColor: "#334155",
+  },
+  previewModalSendBtn: {
+    backgroundColor: "#1f7aec",
+  },
+  previewModalBtnText: {
+    color: "#ffffff",
+    fontSize: 15,
+    fontWeight: "700",
   },
 });

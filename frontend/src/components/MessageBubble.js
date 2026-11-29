@@ -13,12 +13,14 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { resolveImageUrl } from "../config";
 import { Ionicons } from "@expo/vector-icons";
 
-export default function MessageBubble({ message }) {
+export default function MessageBubble({ message, onRetry }) {
   const isMe = message.sender === "me";
   const isImage = message.type === "image" || Boolean(message.imageUrl);
   const imageUrl = resolveImageUrl(message.imageUrl);
   const [modalVisible, setModalVisible] = useState(false);
   const [imageLoading, setImageLoading] = useState(false);
+
+  const status = message.status || "sent"; // 'sending' | 'sent' | 'failed'
 
   return (
     <View style={[styles.wrapper, isMe ? styles.wrapperMine : styles.wrapperTheirs]}>
@@ -27,6 +29,7 @@ export default function MessageBubble({ message }) {
           styles.bubble,
           isMe ? styles.mine : styles.theirs,
           isImage && styles.imageBubble,
+          status === "failed" && styles.failedBubble,
         ]}
       >
         {/* Image Attachment (if applicable) */}
@@ -44,6 +47,12 @@ export default function MessageBubble({ message }) {
                 <ActivityIndicator color={isMe ? "#ffffff" : "#1f7aec"} />
               </View>
             )}
+            {status === "sending" && (
+              <View style={styles.imageStatusOverlay}>
+                <ActivityIndicator color="#ffffff" size="small" />
+                <Text style={styles.imageOverlayText}>Sending...</Text>
+              </View>
+            )}
           </Pressable>
         )}
 
@@ -54,18 +63,38 @@ export default function MessageBubble({ message }) {
           </Text>
         ) : null}
 
-        {/* Timestamp & Status */}
+        {/* Timestamp & Outgoing Lifecycle Status */}
         <View style={styles.footerRow}>
           <Text style={[styles.time, isMe ? styles.mineTime : styles.theirsTime]}>
             {message.time || ""}
           </Text>
           {isMe && (
-            <Ionicons
-              name="checkmark-done"
-              size={14}
-              color="rgba(255, 255, 255, 0.8)"
-              style={styles.statusCheck}
-            />
+            <View style={styles.statusWrapper}>
+              {status === "sending" && (
+                <View style={styles.sendingRow}>
+                  <ActivityIndicator size={10} color="rgba(255, 255, 255, 0.7)" />
+                  <Text style={styles.statusSendingText}>Sending</Text>
+                </View>
+              )}
+              {status === "sent" && (
+                <Ionicons
+                  name="checkmark-done"
+                  size={14}
+                  color="rgba(255, 255, 255, 0.85)"
+                  style={styles.statusCheck}
+                />
+              )}
+              {status === "failed" && (
+                <Pressable
+                  onPress={() => onRetry && onRetry(message)}
+                  style={styles.retryBadge}
+                  hitSlop={6}
+                >
+                  <Ionicons name="refresh-circle" size={16} color="#fee2e2" />
+                  <Text style={styles.retryBadgeText}>Retry</Text>
+                </Pressable>
+              )}
+            </View>
           )}
         </View>
       </View>
@@ -130,6 +159,9 @@ const styles = StyleSheet.create({
     backgroundColor: "#1f7aec",
     borderBottomRightRadius: 4,
   },
+  failedBubble: {
+    backgroundColor: "#ef4444",
+  },
   theirs: {
     backgroundColor: "#ffffff",
     borderBottomLeftRadius: 4,
@@ -139,6 +171,7 @@ const styles = StyleSheet.create({
   text: {
     fontSize: 15,
     lineHeight: 20,
+    flexWrap: "wrap",
   },
   mineText: {
     color: "#ffffff",
@@ -162,8 +195,48 @@ const styles = StyleSheet.create({
   theirsTime: {
     color: "#94a3b8",
   },
+  statusWrapper: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginLeft: 2,
+  },
+  sendingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+  },
+  statusSendingText: {
+    fontSize: 9,
+    color: "rgba(255, 255, 255, 0.75)",
+  },
   statusCheck: {
     marginLeft: 2,
+  },
+  retryBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "rgba(0, 0, 0, 0.2)",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 8,
+    gap: 2,
+  },
+  retryBadgeText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: "#ffffff",
+  },
+  imageStatusOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(0, 0, 0, 0.45)",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 4,
+  },
+  imageOverlayText: {
+    color: "#ffffff",
+    fontSize: 11,
+    fontWeight: "600",
   },
   imageContainer: {
     width: 220,

@@ -1,5 +1,5 @@
 // frontend/src/screens/CameraScreen.js — In-app camera capture using Expo CameraView
-import React, { useState, useRef } from "react";
+import React, { useState, useRef, useEffect } from "react";
 import {
   View,
   Text,
@@ -7,6 +7,8 @@ import {
   Pressable,
   Image,
   ActivityIndicator,
+  Linking,
+  AppState,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { CameraView, useCameraPermissions } from "expo-camera";
@@ -14,6 +16,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { triggerHaptic } from "../services/notificationService";
 
 export default function CameraScreen({ navigation, route }) {
+  const { chatId, name, avatar, isSimulated } = route.params || {};
   const [permission, requestPermission] = useCameraPermissions();
   const [facing, setFacing] = useState("back");
   const [flash, setFlash] = useState("off");
@@ -21,13 +24,30 @@ export default function CameraScreen({ navigation, route }) {
   const [isCapturing, setIsCapturing] = useState(false);
   const cameraRef = useRef(null);
 
-  // Return to chat with confirmed photo URI
+  // Recheck camera permissions if returning from Android Settings
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        requestPermission();
+      }
+    });
+    return () => sub.remove();
+  }, [requestPermission]);
+
+  // Return to chat with confirmed photo URI preserving conversation parameters
   const handleConfirmPhoto = () => {
     triggerHaptic.success();
     if (capturedPhoto?.uri) {
-      // Pass capturedPhotoUri back to the conversation
-      navigation.navigate("IndividualChat", {
-        capturedPhotoUri: capturedPhoto.uri,
+      navigation.navigate({
+        name: "IndividualChat",
+        params: {
+          capturedPhotoUri: capturedPhoto.uri,
+          chatId,
+          name,
+          avatar,
+          isSimulated,
+        },
+        merge: true,
       });
     }
   };
@@ -76,22 +96,44 @@ export default function CameraScreen({ navigation, route }) {
 
   // Permission denied state
   if (!permission.granted) {
+    const isPermanentlyDenied = permission.canAskAgain === false;
+
     return (
       <SafeAreaView style={styles.centered}>
-        <Ionicons name="camera-outline" size={64} color="#64748b" />
-        <Text style={styles.permTitle}>Camera Permission Required</Text>
-        <Text style={styles.permText}>
-          Messenger needs access to your camera to take and send photos directly in your conversations.
+        <Ionicons
+          name={isPermanentlyDenied ? "settings-outline" : "camera-outline"}
+          size={64}
+          color="#64748b"
+        />
+        <Text style={styles.permTitle}>
+          {isPermanentlyDenied ? "Permission Required in Settings" : "Camera Permission Required"}
         </Text>
-        <Pressable
-          style={styles.permButton}
-          onPress={() => {
-            triggerHaptic.medium();
-            requestPermission();
-          }}
-        >
-          <Text style={styles.permButtonText}>Grant Camera Permission</Text>
-        </Pressable>
+        <Text style={styles.permText}>
+          {isPermanentlyDenied
+            ? "Camera access was permanently disabled in Android Settings. Please tap below to open Settings and allow camera permissions."
+            : "Messenger needs access to your camera to take and send photos directly in your conversations."}
+        </Text>
+        {isPermanentlyDenied ? (
+          <Pressable
+            style={styles.permButton}
+            onPress={() => {
+              triggerHaptic.medium();
+              Linking.openSettings();
+            }}
+          >
+            <Text style={styles.permButtonText}>Open Android Settings</Text>
+          </Pressable>
+        ) : (
+          <Pressable
+            style={styles.permButton}
+            onPress={() => {
+              triggerHaptic.medium();
+              requestPermission();
+            }}
+          >
+            <Text style={styles.permButtonText}>Grant Camera Permission</Text>
+          </Pressable>
+        )}
         <Pressable
           style={styles.cancelButton}
           onPress={() => navigation.goBack()}

@@ -10,6 +10,8 @@ import {
   TextInput,
   Alert,
   Platform,
+  AppState,
+  Linking,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import * as Device from "expo-device";
@@ -27,6 +29,7 @@ import {
   registerForPushNotificationsAsync,
   triggerHaptic,
   isRunningInExpoGo,
+  scheduleLocalNotification,
 } from "../services/notificationService";
 
 export default function SettingsScreen() {
@@ -46,6 +49,14 @@ export default function SettingsScreen() {
   useEffect(() => {
     loadSettingsData();
     checkServerConnection();
+
+    const sub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        loadSettingsData();
+        checkServerConnection();
+      }
+    });
+    return () => sub.remove();
   }, []);
 
   async function loadSettingsData() {
@@ -141,6 +152,21 @@ export default function SettingsScreen() {
     } catch (err) {
       Alert.alert("Error", "Could not reach server: " + err.message);
     }
+  };
+
+  const handleTestLocalNotification = async () => {
+    triggerHaptic.medium();
+    await scheduleLocalNotification({
+      title: "Local Notification (Demo Contact)",
+      body: "Hey! This is a local incoming message notification.",
+      data: { chatId: "1", name: "Sakshi Mishra" },
+    });
+    Alert.alert("Local Notification Triggered", "Check your notification shade or status bar.");
+  };
+
+  const handleOpenSettings = () => {
+    triggerHaptic.light();
+    Linking.openSettings();
   };
 
   const handleCopyToken = () => {
@@ -256,6 +282,18 @@ export default function SettingsScreen() {
           <Pressable style={[styles.actionButton, styles.testPushBtn]} onPress={handleTestNotification}>
             <Ionicons name="paper-plane-outline" size={18} color="#ffffff" />
             <Text style={styles.actionButtonText}>Send Test Push</Text>
+          </Pressable>
+        </View>
+
+        <View style={[styles.actionRow, { marginTop: 8 }]}>
+          <Pressable style={[styles.actionButton, styles.testLocalBtn]} onPress={handleTestLocalNotification}>
+            <Ionicons name="notifications-circle-outline" size={18} color="#ffffff" />
+            <Text style={styles.actionButtonText}>Trigger Local Alert</Text>
+          </Pressable>
+
+          <Pressable style={[styles.actionButton, styles.settingsBtn]} onPress={handleOpenSettings}>
+            <Ionicons name="settings-outline" size={18} color="#ffffff" />
+            <Text style={styles.actionButtonText}>Open Settings</Text>
           </Pressable>
         </View>
       </View>
@@ -539,6 +577,12 @@ const styles = StyleSheet.create({
   },
   testPushBtn: {
     backgroundColor: "#0284c7",
+  },
+  testLocalBtn: {
+    backgroundColor: "#10b981",
+  },
+  settingsBtn: {
+    backgroundColor: "#475569",
   },
   actionButtonText: {
     color: "#ffffff",

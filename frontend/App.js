@@ -154,9 +154,27 @@ export default function App() {
     };
   }, []);
 
+  const handleNavReady = () => {
+    try {
+      Notifications.getLastNotificationResponseAsync()
+        .then((response) => {
+          if (response) {
+            const data = response?.notification?.request?.content?.data;
+            if (data && data.chatId && navigationRef.isReady()) {
+              navigationRef.navigate("IndividualChat", {
+                chatId: Number(data.chatId),
+                name: data.name || "Chat",
+              });
+            }
+          }
+        })
+        .catch(() => {});
+    } catch {}
+  };
+
   return (
     <SafeAreaProvider>
-      <NavigationContainer ref={navigationRef}>
+      <NavigationContainer ref={navigationRef} onReady={handleNavReady}>
         <Stack.Navigator>
           {/* Main Tabs (Chats, Settings) */}
           <Stack.Screen

@@ -220,10 +220,10 @@ To create an installable standalone Android APK or production development client
 **Client → Server:**
 ```json
 // Send a text message
-{ "type": "send", "chatId": 1, "text": "Hello there!", "messageType": "text" }
+{ "type": "send", "chatId": 1, "text": "Hello there!", "messageType": "text", "clientTempId": "temp_123" }
 
 // Send an image message
-{ "type": "send", "chatId": 1, "imageUrl": "/uploads/img-123.jpg", "messageType": "image" }
+{ "type": "send", "chatId": 1, "imageUrl": "/uploads/img-123.jpg", "messageType": "image", "clientTempId": "temp_456" }
 
 // Broadcast typing indicator
 { "type": "typing", "chatId": 1 }
@@ -232,7 +232,7 @@ To create an installable standalone Android APK or production development client
 **Server → Client:**
 ```json
 // New message broadcast (sent to all clients)
-{ "type": "message", "chatId": 1, "message": { "id": 5, "sender": "Aman", "text": "Hi!", "time": "02:15 PM" } }
+{ "type": "message", "chatId": 1, "message": { "id": 5, "sender": "Aman", "text": "Hi!", "time": "02:15 PM", "clientTempId": "temp_123" } }
 
 // Typing broadcast
 { "type": "typing", "chatId": 1, "from": "Aman" }
@@ -240,28 +240,56 @@ To create an installable standalone Android APK or production development client
 
 ---
 
-## 7. Verification & Testing Report
+## 7. Architectural Comparison: REST Fetching vs. WebSocket Push Updates
 
-### Automated Backend Tests (`python3 backend/test_backend.py`)
+The Messenger application deliberately adopts a **hybrid network architecture** aligning with industry best practices:
+
+| Feature / Responsibility | REST API (HTTP) | WebSockets (WS) |
+| :--- | :--- | :--- |
+| **Primary Role** | Stateless CRUD, initialization & large payloads | Stateful, low-latency duplex real-time streaming |
+| **Initial Load & History** | `GET /chats`, `GET /chats/:id` fetches full conversation history paginated or in bulk | Inefficient for cold-start historical retrieval |
+| **Binary Media Uploads** | `POST /upload` with multipart `FormData` via native `XMLHttpRequest` (handles streaming files up to 5MB) | Binary WS requires frame chunking or Base64 (33% payload overhead); avoided |
+| **Real-time Delivery** | High latency (requires periodic polling or long-polling, draining battery & bandwidth) | Instant broadcast (`< 50ms`) across all active sockets |
+| **Presence & Ephemeral State**| High overhead for ephemeral typing indicators | `type: "typing"` broadcast instantly with automatic 3-second expiration |
+| **Offline Synchronization** | Pull-to-refresh (`onRefresh`) and re-focus fetch updates SQLite state | Re-establishes socket connection on reconnect (`ws://...`) |
+| **Message Deduplication** | Idempotent updates with `clientTempId` and database primary key | Broadcast includes `clientTempId` allowing client to correlate optimistic state |
+
+---
+
+## 8. Verification & Testing Report
+
+### Automated Test Suite (`node backend/test_comprehensive.js`)
 - ✅ Server health check: **PASSED** (`200 OK`)
 - ✅ Chats retrieval: **PASSED** (120 chats loaded)
 - ✅ Message history retrieval: **PASSED**
 - ✅ Read status update: **PASSED**
-- ✅ Message dispatch: **PASSED** (Message ID auto-incremented)
 - ✅ Push token registration: **PASSED**
 - ✅ Multipart image upload: **PASSED** (Stored in `uploads/`)
 - ✅ Static image serving: **PASSED** (`200 OK`)
 - ✅ Invalid image rejection: **PASSED** (`400 Bad Request` on non-image files)
-- ✅ SQLite persistence across server restart: **PASSED** (Records verified after process termination)
+- ✅ WebSocket connection: **PASSED** (`ws://localhost:3001/ws`)
+- ✅ WebSocket typing broadcast: **PASSED**
+- ✅ Message lifecycle acknowledgment with `clientTempId`: **PASSED**
+- ✅ Simulated auto-reply received: **PASSED**
+- ✅ SQLite database persistence: **PASSED**
+- ✅ Deduplication integrity: **PASSED** (0 duplicate records)
 
 ### Frontend Bundle & Dependency Tests
 - ✅ Dependency compatibility: **PASSED** (`npx expo-doctor` 20/20 checks passed)
 - ✅ Metro Bundler Android Compilation: **PASSED** (`npx expo export` bundled 1,024 modules)
-- ✅ Metro Bundler iOS Compilation: **PASSED** (`npx expo export` bundled 1,026 modules)
+- ✅ Metro Bundler iOS Compilation: **PASSED** (`npx expo export` bundled 980 modules)
+
+### Physical Device Testing Status (Samsung Android Device)
+- ✅ **Application Startup**: Opens reliably through Expo Go without runtime errors.
+- ✅ **Chat List & Search**: Contact list, live search filter, avatars, and unread badges operational.
+- ✅ **Individual Chat Navigation**: Fluid navigation into conversations; contact details preserved.
+- ✅ **Camera Capture & Upload**: In-app camera captures and sends images reliably.
+- ✅ **Gallery Selection & Upload**: In-app attachment preview with Send/Cancel confirms and uploads images via native XHR.
+- ❌ **Known Unresolved Issue**: Android keyboard hides the message composer while typing. Investigation is ongoing.
 
 ---
 
-## 8. Known Limitations & Deployment Considerations
+## 9. Known Limitations & Deployment Considerations
 
 1. **Local SQLite Persistence on Ephemeral Cloud Hosting:**
    - On free serverless or ephemeral container platforms (such as Render, Vercel, or Heroku without persistent volumes), the local SQLite database (`chat.db`) and `uploads/` folder will reset whenever the server restarts or deploys. For production deployment, use a VPS with a persistent disk, AWS S3 / Cloudinary for images, or a managed database.

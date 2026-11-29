@@ -173,6 +173,9 @@ app.post("/chats/:id/messages", (req, res) => {
   }
 
   const message = addMessage(chatId, "me", (text || "").trim(), type, imageUrl);
+  if (req.body.clientTempId) {
+    message.clientTempId = req.body.clientTempId;
+  }
   broadcast({ type: "message", chatId, message });
   res.json({ ok: true, message });
 });
@@ -287,6 +290,9 @@ wss.on("connection", (socket) => {
 
       // 1. Save sender message
       const message = addMessage(chatId, "me", text, messageType, imageUrl);
+      if (msg.clientTempId) {
+        message.clientTempId = msg.clientTempId;
+      }
       // 2. Broadcast to all clients
       broadcast({ type: "message", chatId, message });
 
