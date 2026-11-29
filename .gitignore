@@ -1,0 +1,27 @@
+# Node dependencies
+node_modules/
+
+# Reference repositories (cloned during Phase 1 inspection)
+references/
+
+# Local databases & uploads
+backend/*.db
+backend/*.db-wal
+backend/*.db-shm
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Expo & Native build files
+frontend/.expo/
+frontend/dist/
+frontend/ios/
+frontend/android/
+
+# Environment files and credentials
+.env
+*.local
+google-services.json
+GoogleService-Info.plist
+
+# OS files
+.DS_Store

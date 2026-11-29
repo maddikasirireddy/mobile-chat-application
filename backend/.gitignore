@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Database files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Uploaded media files
+uploads/*
+!uploads/.gitkeep
+
+# Environment files
+.env
+.env.local
+
+# OS Files
+.DS_Store

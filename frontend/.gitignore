@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.npm
+
+# Expo & Builds
+.expo/
+dist/
+web-build/
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+
+# Native Directories (CNG managed by Expo)
+ios/
+android/
+
+# Environment and Credentials
+.env
+.env*.local
+google-services.json
+GoogleService-Info.plist
+
+# OS Files
+.DS_Store
+Thumbs.db
