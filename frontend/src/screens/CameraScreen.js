@@ -22,6 +22,8 @@ export default function CameraScreen({ navigation, route }) {
   const [flash, setFlash] = useState("off");
   const [capturedPhoto, setCapturedPhoto] = useState(null);
   const [isCapturing, setIsCapturing] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState(false);
   const cameraRef = useRef(null);
 
   // Recheck camera permissions if returning from Android Settings
@@ -54,6 +56,8 @@ export default function CameraScreen({ navigation, route }) {
 
   const handleRetake = () => {
     triggerHaptic.light();
+    setPreviewError(false);
+    setPreviewLoading(false);
     setCapturedPhoto(null);
   };
 
@@ -76,7 +80,16 @@ export default function CameraScreen({ navigation, route }) {
           quality: 0.8,
           skipProcessing: false,
         });
-        setCapturedPhoto(photo);
+        if (photo?.uri) {
+          const normalizedUri =
+            photo.uri.startsWith("file://") ||
+            photo.uri.startsWith("content://") ||
+            photo.uri.startsWith("http")
+              ? photo.uri
+              : `file://${photo.uri}`;
+          setPreviewError(false);
+          setCapturedPhoto({ ...photo, uri: normalizedUri });
+        }
       } catch (err) {
         console.warn("Failed to take photo:", err);
       } finally {
@@ -149,14 +162,46 @@ export default function CameraScreen({ navigation, route }) {
       {/* Captured Photo Preview Screen */}
       {capturedPhoto ? (
         <View style={styles.previewContainer}>
-          <Image
-            source={{ uri: capturedPhoto.uri }}
-            style={styles.previewImage}
-            resizeMode="cover"
-          />
-          <SafeAreaView style={styles.previewOverlay}>
+          <View style={styles.previewImageWrapper}>
+            <Image
+              key={capturedPhoto.uri}
+              source={{ uri: capturedPhoto.uri }}
+              style={styles.previewImage}
+              resizeMode="contain"
+              onLoadStart={() => setPreviewLoading(true)}
+              onLoadEnd={() => setPreviewLoading(false)}
+              onError={(e) => {
+                console.warn("Preview image error:", e?.nativeEvent?.error);
+                setPreviewLoading(false);
+                setPreviewError(true);
+              }}
+            />
+            {previewLoading && (
+              <View style={styles.previewLoaderOverlay}>
+                <ActivityIndicator size="large" color="#ffffff" />
+              </View>
+            )}
+            {previewError && (
+              <View style={styles.previewLoaderOverlay}>
+                <Ionicons name="image-outline" size={48} color="#94a3b8" />
+                <Text style={styles.previewErrorText}>
+                  Unable to render preview, you can still send or retake.
+                </Text>
+              </View>
+            )}
+          </View>
+
+          <SafeAreaView style={styles.previewOverlay} pointerEvents="box-none">
             <View style={styles.previewTopBar}>
+              <Pressable
+                style={styles.iconCircle}
+                onPress={() => navigation.goBack()}
+                accessibilityLabel="Cancel camera"
+              >
+                <Ionicons name="close" size={24} color="#ffffff" />
+              </Pressable>
               <Text style={styles.previewTitle}>Photo Preview</Text>
+              <View style={styles.bottomSidePlaceholder} />
             </View>
 
             <View style={styles.previewActions}>
@@ -339,18 +384,44 @@ const styles = StyleSheet.create({
   flipBtn: {},
   previewContainer: {
     flex: 1,
+    backgroundColor: "#000000",
+  },
+  previewImageWrapper: {
+    flex: 1,
+    width: "100%",
+    height: "100%",
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: "#000000",
   },
   previewImage: {
+    width: "100%",
+    height: "100%",
+  },
+  previewLoaderOverlay: {
     ...StyleSheet.absoluteFillObject,
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: "rgba(0, 0, 0, 0.5)",
+    padding: 24,
+  },
+  previewErrorText: {
+    color: "#e2e8f0",
+    fontSize: 14,
+    textAlign: "center",
+    marginTop: 12,
   },
   previewOverlay: {
-    flex: 1,
+    ...StyleSheet.absoluteFillObject,
     justifyContent: "space-between",
-    backgroundColor: "rgba(0, 0, 0, 0.2)",
+    backgroundColor: "transparent",
   },
   previewTopBar: {
+    flexDirection: "row",
     alignItems: "center",
-    paddingTop: 16,
+    justifyContent: "space-between",
+    paddingHorizontal: 20,
+    paddingTop: 10,
   },
   previewTitle: {
     color: "#ffffff",

@@ -15,7 +15,12 @@ import { Ionicons } from "@expo/vector-icons";
 import ChatItem from "../components/ChatItem";
 import { fetchChats } from "../api/chatApi";
 import { getCachedChats, saveCachedChats } from "../storage/chatStorage";
-import { triggerHaptic } from "../services/notificationService";
+import { triggerHaptic, getActiveChatId } from "../services/notificationService";
+import {
+  connectWebSocket,
+  subscribeWsMessages,
+  subscribeWsStatus,
+} from "../services/wsService";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 export default function ChatListScreen({ navigation }) {
@@ -58,18 +63,70 @@ export default function ChatListScreen({ navigation }) {
 
   // Fetch when screen mounts, comes into focus, or returns from background
   useEffect(() => {
+    // Load cached conversations immediately so offline mode renders without delay
+    getCachedChats().then((cached) => {
+      if (cached && cached.length > 0) {
+        setChats((prev) => (prev.length === 0 ? cached : prev));
+        setLoading(false);
+      }
+    });
+
     loadChats();
-    const unsubscribe = navigation.addListener("focus", () => {
+    connectWebSocket();
+
+    const unsubscribeFocus = navigation.addListener("focus", () => {
       loadChats();
     });
+
     const sub = AppState.addEventListener("change", (nextState) => {
       if (nextState === "active") {
         loadChats();
       }
     });
+
+    const unsubWsStatus = subscribeWsStatus((isOpen) => {
+      if (isOpen) {
+        loadChats();
+      }
+    });
+
+    const unsubWsMessages = subscribeWsMessages((data) => {
+      if (data.type === "message" && data.message) {
+        const incomingChatId = Number(data.chatId);
+        const msg = data.message;
+        const isFromMe = msg.sender === "me";
+        const isCurrentlyActive = getActiveChatId() === incomingChatId;
+
+        setChats((prev) => {
+          const idx = prev.findIndex((c) => Number(c.id) === incomingChatId);
+          if (idx === -1) return prev;
+
+          const existing = prev[idx];
+          const updatedChat = {
+            ...existing,
+            lastMessage: msg.type === "image" ? "📷 Photo" : msg.text || "",
+            lastType: msg.type || "text",
+            lastTime: msg.time || existing.lastTime,
+            lastSender: msg.sender,
+            unreadCount:
+              !isFromMe && !isCurrentlyActive
+                ? (existing.unreadCount || 0) + 1
+                : existing.unreadCount,
+          };
+
+          const remaining = prev.filter((_, i) => i !== idx);
+          const next = [updatedChat, ...remaining];
+          saveCachedChats(next);
+          return next;
+        });
+      }
+    });
+
     return () => {
-      unsubscribe();
+      unsubscribeFocus();
       sub.remove();
+      unsubWsStatus();
+      unsubWsMessages();
     };
   }, [navigation, loadChats]);
 

@@ -9,16 +9,19 @@ import {
   Modal,
   ActivityIndicator,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { resolveImageUrl } from "../config";
 import { Ionicons } from "@expo/vector-icons";
 
 export default function MessageBubble({ message, onRetry }) {
+  const insets = useSafeAreaInsets();
   const isMe = message.sender === "me";
-  const isImage = message.type === "image" || Boolean(message.imageUrl);
-  const imageUrl = resolveImageUrl(message.imageUrl);
+  const isImage = message.type === "image" || Boolean(message.imageUrl) || Boolean(message.localImageUri);
+  const imageUrl = resolveImageUrl(message.imageUrl || message.localImageUri);
   const [modalVisible, setModalVisible] = useState(false);
   const [imageLoading, setImageLoading] = useState(false);
+  const [modalImageLoading, setModalImageLoading] = useState(false);
+  const [modalImageError, setModalImageError] = useState(false);
 
   const status = message.status || "sent"; // 'sending' | 'sent' | 'failed'
 
@@ -34,7 +37,15 @@ export default function MessageBubble({ message, onRetry }) {
       >
         {/* Image Attachment (if applicable) */}
         {isImage && imageUrl && (
-          <Pressable onPress={() => setModalVisible(true)} style={styles.imageContainer}>
+          <Pressable
+            onPress={() => {
+              setModalImageError(false);
+              setModalImageLoading(true);
+              setModalVisible(true);
+            }}
+            style={styles.imageContainer}
+            accessibilityLabel="View full-screen image"
+          >
             <Image
               source={{ uri: imageUrl }}
               style={styles.imageThumb}
@@ -103,25 +114,56 @@ export default function MessageBubble({ message, onRetry }) {
       {isImage && imageUrl && (
         <Modal
           visible={modalVisible}
-          transparent={true}
+          transparent={false}
+          statusBarTranslucent={true}
           animationType="fade"
           onRequestClose={() => setModalVisible(false)}
         >
-          <SafeAreaView style={styles.modalBackdrop}>
-            <Pressable
-              style={styles.modalCloseButton}
-              onPress={() => setModalVisible(false)}
-            >
-              <Ionicons name="close-circle" size={36} color="#ffffff" />
-            </Pressable>
+          <View
+            style={[
+              styles.modalBackdrop,
+              {
+                paddingTop: Math.max(insets.top, 16),
+                paddingBottom: Math.max(insets.bottom, 16),
+              },
+            ]}
+          >
+            <View style={styles.modalTopBar}>
+              <Pressable
+                style={styles.modalCloseButton}
+                onPress={() => setModalVisible(false)}
+                hitSlop={12}
+                accessibilityLabel="Close full-screen image"
+              >
+                <Ionicons name="close" size={26} color="#ffffff" />
+              </Pressable>
+            </View>
+
             <View style={styles.modalImageContainer}>
               <Image
                 source={{ uri: imageUrl }}
                 style={styles.modalFullImage}
                 resizeMode="contain"
+                onLoadStart={() => setModalImageLoading(true)}
+                onLoadEnd={() => setModalImageLoading(false)}
+                onError={() => {
+                  setModalImageLoading(false);
+                  setModalImageError(true);
+                }}
               />
+              {modalImageLoading && (
+                <View style={styles.modalStatusOverlay}>
+                  <ActivityIndicator size="large" color="#ffffff" />
+                </View>
+              )}
+              {modalImageError && (
+                <View style={styles.modalStatusOverlay}>
+                  <Ionicons name="alert-circle-outline" size={44} color="#f87171" />
+                  <Text style={styles.modalErrorText}>Could not load full-size image.</Text>
+                </View>
+              )}
             </View>
-          </SafeAreaView>
+          </View>
         </Modal>
       )}
     </View>
@@ -258,24 +300,44 @@ const styles = StyleSheet.create({
   },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: "rgba(0, 0, 0, 0.95)",
+    backgroundColor: "#000000",
+    justifyContent: "space-between",
+  },
+  modalTopBar: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    zIndex: 10,
+  },
+  modalCloseButton: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: "rgba(255, 255, 255, 0.2)",
     justifyContent: "center",
     alignItems: "center",
   },
-  modalCloseButton: {
-    position: "absolute",
-    top: 50,
-    right: 20,
-    zIndex: 10,
-  },
   modalImageContainer: {
+    flex: 1,
     width: "100%",
-    height: "80%",
     justifyContent: "center",
     alignItems: "center",
   },
   modalFullImage: {
     width: "100%",
     height: "100%",
+  },
+  modalStatusOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: "rgba(0, 0, 0, 0.45)",
+    gap: 10,
+  },
+  modalErrorText: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "600",
   },
 });

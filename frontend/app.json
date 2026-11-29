@@ -1,5 +1,6 @@
 {
   "expo": {
+    "scheme": "messenger",
     "name": "Messenger",
     "slug": "messenger",
     "version": "1.0.0",
@@ -22,7 +23,8 @@
         "android.permission.CAMERA",
         "android.permission.READ_MEDIA_IMAGES",
         "android.permission.POST_NOTIFICATIONS",
-        "android.permission.VIBRATE"
+        "android.permission.VIBRATE",
+        "android.permission.RECORD_AUDIO"
       ]
     },
     "plugins": [
@@ -50,6 +52,11 @@
     ],
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "a263171b-1680-4117-a34d-741b73023048"
+      }
     }
   }
 }

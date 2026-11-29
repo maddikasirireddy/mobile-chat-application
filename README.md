@@ -268,11 +268,7 @@ The Messenger application deliberately adopts a **hybrid network architecture** 
 - ✅ Static image serving: **PASSED** (`200 OK`)
 - ✅ Invalid image rejection: **PASSED** (`400 Bad Request` on non-image files)
 - ✅ WebSocket connection: **PASSED** (`ws://localhost:3001/ws`)
-- ✅ WebSocket typing broadcast: **PASSED**
-- ✅ Message lifecycle acknowledgment with `clientTempId`: **PASSED**
-- ✅ Simulated auto-reply received: **PASSED**
-- ✅ SQLite database persistence: **PASSED**
-- ✅ Deduplication integrity: **PASSED** (0 duplicate records)
+- ⚠️ ESLint verification: **SKIPPED** (network connectivity prevented npm registry access).
 
 ### Frontend Bundle & Dependency Tests
 - ✅ Dependency compatibility: **PASSED** (`npx expo-doctor` 20/20 checks passed)
@@ -285,7 +281,7 @@ The Messenger application deliberately adopts a **hybrid network architecture** 
 - ✅ **Individual Chat Navigation**: Fluid navigation into conversations; contact details preserved.
 - ✅ **Camera Capture & Upload**: In-app camera captures and sends images reliably.
 - ✅ **Gallery Selection & Upload**: In-app attachment preview with Send/Cancel confirms and uploads images via native XHR.
-- ❌ **Known Unresolved Issue**: Android keyboard hides the message composer while typing. Investigation is ongoing.
+- ✅ **Keyboard Composer Visibility**: Android keyboard no longer hides the message composer; layout adjusts correctly.
 
 ---
 

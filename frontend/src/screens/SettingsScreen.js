@@ -15,7 +15,6 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import * as Device from "expo-device";
-import * as Notifications from "expo-notifications";
 import Constants from "expo-constants";
 import {
   getStoredPushToken,
@@ -27,14 +26,18 @@ import {
 import { SERVER_HOST, setServerHost, getHttpBaseUrl } from "../config";
 import {
   registerForPushNotificationsAsync,
+  getNotificationPermissionStatusAsync,
+  ensureNotificationPermissionAsync,
   triggerHaptic,
   isRunningInExpoGo,
   scheduleLocalNotification,
 } from "../services/notificationService";
+import { reconnectWebSocket } from "../services/wsService";
 
 export default function SettingsScreen() {
   const [pushToken, setPushToken] = useState(null);
   const [notificationPermission, setNotificationPermission] = useState("Checking...");
+  const [canAskNotificationAgain, setCanAskNotificationAgain] = useState(true);
   const [serverAddress, setServerAddress] = useState(SERVER_HOST);
   const [serverStatus, setServerStatus] = useState("Testing...");
   const [tokenCopied, setTokenCopied] = useState(false);
@@ -64,9 +67,10 @@ export default function SettingsScreen() {
     const token = await getStoredPushToken();
     setPushToken(token);
 
-    // Notification permissions
-    const { status } = await Notifications.getPermissionsAsync();
-    setNotificationPermission(status);
+    // Notification permissions (rechecked on mount and when returning from Android Settings)
+    const perm = await getNotificationPermissionStatusAsync();
+    setNotificationPermission(perm.status);
+    setCanAskNotificationAgain(perm.canAskAgain);
 
     // Stored settings
     const storedSettings = await getSettings();
@@ -98,6 +102,7 @@ export default function SettingsScreen() {
     triggerHaptic.light();
     setServerHost(serverAddress);
     await saveServerHost(serverAddress);
+    reconnectWebSocket();
     await checkServerConnection();
     Alert.alert("Server Configured", `Backend address set to: ${serverAddress}`);
   };
@@ -111,16 +116,31 @@ export default function SettingsScreen() {
 
   const handleRequestPushToken = async () => {
     triggerHaptic.medium();
+    const perm = await ensureNotificationPermissionAsync();
+    setNotificationPermission(perm.status);
+    setCanAskNotificationAgain(perm.canAskAgain);
+
+    if (!perm.granted && !perm.canAskAgain) {
+      Alert.alert(
+        "Notifications Disabled in Settings",
+        "Notification permission was permanently denied. Please open Android Settings and enable Notifications for this app.",
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Open Settings", onPress: () => Linking.openSettings() },
+        ]
+      );
+      return;
+    }
+
     const result = await registerForPushNotificationsAsync();
     if (result.token) {
       setPushToken(result.token);
       setNotificationPermission("granted");
       Alert.alert("Push Notification Registered", "Expo Push Token generated and registered with backend.");
     } else if (result.status === "expo_go") {
-      setNotificationPermission("Expo Go (EAS dev build needed)");
       Alert.alert(
         "Expo Go Notice",
-        "Modern Expo Go (SDK 52+) does not support remote push notifications directly. Remote notifications work fully in an EAS Development Build or preview APK (eas build --profile preview)."
+        `Local notifications permission: ${perm.status}. Remote FCM push tokens require an EAS Development Build or preview APK.`
       );
     } else {
       setNotificationPermission(result.status);
@@ -156,12 +176,49 @@ export default function SettingsScreen() {
 
   const handleTestLocalNotification = async () => {
     triggerHaptic.medium();
-    await scheduleLocalNotification({
-      title: "Local Notification (Demo Contact)",
-      body: "Hey! This is a local incoming message notification.",
-      data: { chatId: "1", name: "Sakshi Mishra" },
+    const result = await scheduleLocalNotification({
+      title: "Sakshi Mishra",
+      body: "Hey! Tap this alert to jump straight into the conversation.",
+      data: {
+        chatId: "1",
+        name: "Sakshi Mishra",
+        avatar: "SM",
+        isSimulated: 1,
+      },
+      bypassSuppression: true,
     });
-    Alert.alert("Local Notification Triggered", "Check your notification shade or status bar.");
+
+    const perm = await getNotificationPermissionStatusAsync();
+    setNotificationPermission(perm.status);
+    setCanAskNotificationAgain(perm.canAskAgain);
+
+    if (result?.ok) {
+      Alert.alert(
+        "Local Notification Sent",
+        `Notification scheduled (ID: ${result.identifier}). Pull down the Android notification panel to view and tap it.`
+      );
+    } else if (result?.reason === "permission_denied") {
+      if (!result.canAskAgain) {
+        Alert.alert(
+          "Permission Required in Settings",
+          "Notifications are blocked for this app. Tap Open Settings to enable notifications, then return here.",
+          [
+            { text: "Cancel", style: "cancel" },
+            { text: "Open Settings", onPress: () => Linking.openSettings() },
+          ]
+        );
+      } else {
+        Alert.alert(
+          "Notification Permission Denied",
+          "Please allow notification permissions when prompted so alerts can appear in your Android notification panel."
+        );
+      }
+    } else {
+      Alert.alert(
+        "Notification Failed",
+        result?.error || "Could not schedule local notification."
+      );
+    }
   };
 
   const handleOpenSettings = () => {
@@ -207,8 +264,8 @@ export default function SettingsScreen() {
                     serverStatus === "Online"
                       ? "#10b981"
                       : serverStatus === "Testing..."
-                      ? "#f59e0b"
-                      : "#ef4444",
+                        ? "#f59e0b"
+                        : "#ef4444",
                 },
               ]}
             />
@@ -247,10 +304,28 @@ export default function SettingsScreen() {
             <Ionicons name="notifications-outline" size={20} color="#1f7aec" />
             <Text style={styles.rowLabel}>Permission Status</Text>
           </View>
-          <Text style={[styles.badgeTextValue, notificationPermission === "granted" && styles.grantedText]}>
-            {notificationPermission}
+          <Text
+            style={[
+              styles.badgeTextValue,
+              notificationPermission === "granted" && styles.grantedText,
+              notificationPermission === "denied" && { color: "#dc2626", backgroundColor: "#fee2e2" },
+            ]}
+          >
+            {notificationPermission === "denied" && !canAskNotificationAgain
+              ? "denied (Settings)"
+              : notificationPermission}
           </Text>
         </View>
+
+        {notificationPermission === "denied" && (
+          <View style={{ paddingHorizontal: 14, paddingBottom: 12 }}>
+            <Text style={{ fontSize: 12, color: "#b91c1c", lineHeight: 17 }}>
+              {!canAskNotificationAgain
+                ? "Notifications are blocked in Android Settings. Tap Open Settings below to enable them."
+                : "Notification permission is denied. Tap Trigger Local Alert or Open Settings to grant permission."}
+            </Text>
+          </View>
+        )}
 
         <View style={styles.divider} />
 

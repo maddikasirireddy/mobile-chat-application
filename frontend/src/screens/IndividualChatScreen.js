@@ -17,13 +17,13 @@ import {
   AppState,
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import { useFocusEffect } from "@react-navigation/native";
 import * as ImagePicker from "expo-image-picker";
-import { useHeaderHeight } from "@react-navigation/elements";
 import { Ionicons } from "@expo/vector-icons";
 import MessageBubble from "../components/MessageBubble";
 import InputToolbar from "../components/InputToolbar";
 import { fetchChatHistory, markChatRead, uploadImage } from "../api/chatApi";
-import { getWsUrl, getHttpBaseUrl } from "../config";
+import { getHttpBaseUrl } from "../config";
 import {
   getCachedMessages,
   saveCachedMessages,
@@ -34,13 +34,28 @@ import {
 import {
   triggerHaptic,
   setActiveChatId,
-  scheduleLocalNotification,
 } from "../services/notificationService";
+import {
+  connectWebSocket,
+  subscribeWsMessages,
+  subscribeWsStatus,
+  sendWsPayload,
+  isWsConnected,
+} from "../services/wsService";
 
 export default function IndividualChatScreen({ route, navigation }) {
+  // Guard against missing or invalid route params (e.g., from malformed notification)
+  const chatIdParam = Number(route.params?.chatId);
+  if (!chatIdParam || Number.isNaN(chatIdParam)) {
+    console.warn('[IndividualChat] Invalid or missing chatId in route params; redirecting to chat list');
+    // Navigate to MainTabs (chat list) safely
+    navigation.navigate('MainTabs');
+    return null;
+  }
+
   // Preserve initial route params in a ref so conversation identity is never lost
   const initialParams = useRef({
-    chatId: Number(route.params?.chatId),
+    chatId: chatIdParam,
     name: route.params?.name || "Chat",
     avatar: route.params?.avatar || "C",
     isSimulated: route.params?.isSimulated === 1 ? 1 : 0,
@@ -55,21 +70,30 @@ export default function IndividualChatScreen({ route, navigation }) {
   const [draft, setDraft] = useState("");
   const [typing, setTyping] = useState(null);
   const [isUploading, setIsUploading] = useState(false);
-  const [wsConnected, setWsConnected] = useState(false);
+  const [wsConnected, setWsConnected] = useState(isWsConnected());
   const [isKeyboardVisible, setKeyboardVisible] = useState(false);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [pendingImageUri, setPendingImageUri] = useState(null);
+  const [customHeaderHeight, setCustomHeaderHeight] = useState(0);
 
-  const socketRef = useRef(null);
   const listRef = useRef(null);
   const lastTypingSent = useRef(0);
   const draftRef = useRef("");
-  const headerHeight = useHeaderHeight();
+  const wasDisconnectedRef = useRef(false);
   const insets = useSafeAreaInsets();
 
-  // Track active conversation and auto-save draft on AppState background transition
+  // Track navigation focus for active conversation notification suppression
+  useFocusEffect(
+    useCallback(() => {
+      setActiveChatId(chatId);
+      return () => {
+        setActiveChatId(null);
+      };
+    }, [chatId])
+  );
+
+  // Auto-save draft on AppState background transition
   useEffect(() => {
-    setActiveChatId(chatId);
     const sub = AppState.addEventListener("change", (nextState) => {
       if (nextState.match(/inactive|background/)) {
         if (draftRef.current) {
@@ -78,7 +102,6 @@ export default function IndividualChatScreen({ route, navigation }) {
       }
     });
     return () => {
-      setActiveChatId(null);
       sub.remove();
     };
   }, [chatId]);
@@ -113,27 +136,6 @@ export default function IndividualChatScreen({ route, navigation }) {
       hideSub.remove();
     };
   }, []);
-
-  // Custom Header Setup preserving contact details
-  useEffect(() => {
-    navigation.setOptions({
-      headerTitle: () => (
-        <View style={styles.headerTitleContainer}>
-          <View style={styles.headerAvatar}>
-            <Text style={styles.headerAvatarText}>{avatar}</Text>
-          </View>
-          <View style={styles.headerTextWrapper}>
-            <Text style={styles.headerName} numberOfLines={1}>
-              {name}
-            </Text>
-            <Text style={styles.headerSubtitle} numberOfLines={1}>
-              {typing ? `${typing} is typing…` : isSimulated ? "Demo Contact (Auto-reply)" : "Online"}
-            </Text>
-          </View>
-        </View>
-      ),
-    });
-  }, [navigation, name, avatar, isSimulated, typing]);
 
   // 1. Initial Load: Load cached messages and draft from AsyncStorage first
   useEffect(() => {
@@ -175,107 +177,95 @@ export default function IndividualChatScreen({ route, navigation }) {
     };
   }, [chatId]);
 
-  // 2. WebSocket Connection Lifecycle
+  // 2. Shared WebSocket Subscription & Reconnection Sync
   useEffect(() => {
-    let socket;
-    try {
-      socket = new WebSocket(getWsUrl());
-      socketRef.current = socket;
+    connectWebSocket();
 
-      socket.onopen = () => {
-        setWsConnected(true);
-      };
-
-      socket.onmessage = (event) => {
+    const unsubStatus = subscribeWsStatus(async (isOpen) => {
+      setWsConnected(isOpen);
+      if (!isOpen) {
+        wasDisconnectedRef.current = true;
+      } else if (wasDisconnectedRef.current) {
+        wasDisconnectedRef.current = false;
+        // Re-sync chat history after reconnection, preserving any local failed/sending items
         try {
-          const data = JSON.parse(event.data);
-          
-          if (data.type === "message") {
-            const incomingChatId = Number(data.chatId);
-            const isCurrentChat = incomingChatId === chatId;
-            const isFromMe = data.message.sender === "me";
-
-            // If message is for another chat or app is in background, trigger a local notification
-            if (!isFromMe) {
-              const isForegroundCurrent = isCurrentChat && AppState.currentState === "active";
-              if (!isForegroundCurrent) {
-                scheduleLocalNotification({
-                  title: isCurrentChat ? name : `Message from Chat #${incomingChatId}`,
-                  body: data.message.text || "Sent a photo",
-                  data: {
-                    chatId: String(incomingChatId),
-                    name: isCurrentChat ? name : "Chat",
-                  },
-                });
-              }
-            }
-
-            if (!isCurrentChat) return;
-
-            setTyping(null);
+          const chatData = await fetchChatHistory(chatId);
+          if (chatData && chatData.messages) {
             setMessages((prev) => {
-              // 1. Check if clientTempId matches an optimistic message
-              if (data.message.clientTempId) {
-                const matchIdx = prev.findIndex((m) => m.clientTempId === data.message.clientTempId);
-                if (matchIdx !== -1) {
-                  const updated = [...prev];
-                  updated[matchIdx] = { ...data.message, status: "sent" };
-                  saveCachedMessages(chatId, updated);
-                  return updated;
-                }
-              }
-
-              // 2. Deduplicate by exact DB ID
-              const exists = prev.some((m) => m.id === data.message.id);
-              if (exists) return prev;
-
-              // 3. Fallback: match recent pending outgoing message with same text/type
-              if (isFromMe) {
-                const pendingIdx = prev.findIndex(
-                  (m) =>
-                    m.status === "sending" &&
-                    m.sender === "me" &&
-                    (m.text === data.message.text || (m.type === "image" && data.message.type === "image"))
-                );
-                if (pendingIdx !== -1) {
-                  const updated = [...prev];
-                  updated[pendingIdx] = { ...data.message, status: "sent" };
-                  saveCachedMessages(chatId, updated);
-                  return updated;
-                }
-              }
-
-              const next = [...prev, { ...data.message, status: "sent" }];
-              saveCachedMessages(chatId, next);
-              return next;
+              const serverIds = new Set(chatData.messages.map((m) => m.id));
+              const localPendingOrFailed = prev.filter(
+                (m) =>
+                  (m.status === "failed" || m.status === "sending") &&
+                  !serverIds.has(m.id)
+              );
+              const merged = [...chatData.messages, ...localPendingOrFailed];
+              saveCachedMessages(chatId, merged);
+              return merged;
             });
-            triggerHaptic.light();
+          }
+        } catch {}
+      }
+    });
+
+    const unsubMessages = subscribeWsMessages((data) => {
+      if (data.type === "message") {
+        const incomingChatId = Number(data.chatId);
+        if (incomingChatId !== chatId) return;
+
+        const isFromMe = data.message.sender === "me";
+        setTyping(null);
+        setMessages((prev) => {
+          // 1. Check if clientTempId matches an optimistic message
+          if (data.message.clientTempId) {
+            const matchIdx = prev.findIndex((m) => m.clientTempId === data.message.clientTempId);
+            if (matchIdx !== -1) {
+              const updated = [...prev];
+              updated[matchIdx] = { ...data.message, status: "sent" };
+              saveCachedMessages(chatId, updated);
+              return updated;
+            }
           }
 
-          if (data.type === "typing" && Number(data.chatId) === chatId && data.from !== "me") {
-            setTyping(data.from);
-            setTimeout(() => setTyping(null), 3000);
+          // 2. Deduplicate by exact DB ID
+          const exists = prev.some((m) => m.id === data.message.id);
+          if (exists) return prev;
+
+          // 3. Fallback: match recent pending outgoing message with same text/type
+          if (isFromMe) {
+            const pendingIdx = prev.findIndex(
+              (m) =>
+                m.status === "sending" &&
+                m.sender === "me" &&
+                (m.text === data.message.text || (m.type === "image" && data.message.type === "image"))
+            );
+            if (pendingIdx !== -1) {
+              const updated = [...prev];
+              updated[pendingIdx] = { ...data.message, status: "sent" };
+              saveCachedMessages(chatId, updated);
+              return updated;
+            }
           }
-        } catch (err) {
-          console.warn("Error parsing WebSocket message:", err);
+
+          const next = [...prev, { ...data.message, status: "sent" }];
+          saveCachedMessages(chatId, next);
+          return next;
+        });
+
+        if (!isFromMe) {
+          markChatRead(chatId);
         }
-      };
+        triggerHaptic.light();
+      }
 
-      socket.onclose = () => {
-        setWsConnected(false);
-      };
-
-      socket.onerror = (err) => {
-        console.warn("WebSocket error:", err?.message || err);
-      };
-    } catch (e) {
-      console.warn("Failed to initiate WebSocket connection:", e);
-    }
+      if (data.type === "typing" && Number(data.chatId) === chatId && data.from !== "me") {
+        setTyping(data.from);
+        setTimeout(() => setTyping(null), 3000);
+      }
+    });
 
     return () => {
-      if (socket) {
-        socket.close();
-      }
+      unsubStatus();
+      unsubMessages();
     };
   }, [chatId]);
 
@@ -296,11 +286,8 @@ export default function IndividualChatScreen({ route, navigation }) {
     saveDraft(chatId, text);
 
     const now = Date.now();
-    if (
-      now - lastTypingSent.current > 2000 &&
-      socketRef.current?.readyState === WebSocket.OPEN
-    ) {
-      socketRef.current.send(JSON.stringify({ type: "typing", chatId }));
+    if (now - lastTypingSent.current > 2000 && isWsConnected()) {
+      sendWsPayload({ type: "typing", chatId });
       lastTypingSent.current = now;
     }
   };
@@ -328,31 +315,23 @@ export default function IndividualChatScreen({ route, navigation }) {
     draftRef.current = "";
     clearDraft(chatId);
 
-    let sent = false;
-    if (socketRef.current?.readyState === WebSocket.OPEN) {
-      try {
-        socketRef.current.send(
-          JSON.stringify({
-            type: "send",
-            chatId,
-            text: textToSend,
-            messageType: "text",
-            clientTempId,
-          })
-        );
-        sent = true;
-      } catch (err) {
-        console.warn("WebSocket send error:", err);
-      }
-    }
+    const sent = sendWsPayload({
+      type: "send",
+      chatId,
+      text: textToSend,
+      messageType: "text",
+      clientTempId,
+    });
 
     if (!sent) {
-      // Mark as failed immediately if socket is closed
-      setMessages((prev) =>
-        prev.map((m) =>
+      // Mark as failed immediately if socket is closed and persist so it remains recoverable
+      setMessages((prev) => {
+        const next = prev.map((m) =>
           m.clientTempId === clientTempId ? { ...m, status: "failed" } : m
-        )
-      );
+        );
+        saveCachedMessages(chatId, next);
+        return next;
+      });
     } else {
       // Timeout fallback: if no server confirmation after 7 seconds, mark as failed
       setTimeout(() => {
@@ -396,20 +375,15 @@ export default function IndividualChatScreen({ route, navigation }) {
       // Upload image to backend via XHR helper
       const uploadRes = await uploadImage(imageUri);
       if (uploadRes && uploadRes.url) {
-        let sent = false;
-        if (socketRef.current?.readyState === WebSocket.OPEN) {
-          socketRef.current.send(
-            JSON.stringify({
-              type: "send",
-              chatId,
-              text: "",
-              messageType: "image",
-              imageUrl: uploadRes.url,
-              clientTempId,
-            })
-          );
-          sent = true;
-        } else {
+        let sent = sendWsPayload({
+          type: "send",
+          chatId,
+          text: "",
+          messageType: "image",
+          imageUrl: uploadRes.url,
+          clientTempId,
+        });
+        if (!sent) {
           // REST Fallback
           const res = await fetch(`${getHttpBaseUrl()}/chats/${chatId}/messages`, {
             method: "POST",
@@ -479,21 +453,13 @@ export default function IndividualChatScreen({ route, navigation }) {
         )
       );
 
-      let sent = false;
-      if (socketRef.current?.readyState === WebSocket.OPEN) {
-        try {
-          socketRef.current.send(
-            JSON.stringify({
-              type: "send",
-              chatId,
-              text: failedMsg.text,
-              messageType: "text",
-              clientTempId: failedMsg.clientTempId,
-            })
-          );
-          sent = true;
-        } catch {}
-      }
+      const sent = sendWsPayload({
+        type: "send",
+        chatId,
+        text: failedMsg.text,
+        messageType: "text",
+        clientTempId: failedMsg.clientTempId,
+      });
 
       if (!sent) {
         // Fallback to REST
@@ -666,23 +632,61 @@ export default function IndividualChatScreen({ route, navigation }) {
     </>
   );
 
+  const androidKeyboardPadding = keyboardHeight;
+
   return (
     <View style={styles.outerContainer}>
-      {Platform.OS === "ios" ? (
-        <KeyboardAvoidingView
-          style={styles.container}
-          behavior="padding"
-          keyboardVerticalOffset={headerHeight}
+      {/* Safe-Area-Aware Custom Header (matches ChatListScreen) */}
+      <View
+        style={[styles.customHeader, { paddingTop: Math.max(insets.top, 12) }]}
+        onLayout={(e) => setCustomHeaderHeight(e.nativeEvent.layout.height)}
+      >
+        <Pressable
+          onPress={() => navigation.goBack()}
+          style={styles.headerBackButton}
+          hitSlop={10}
+          accessibilityLabel="Back to chats"
         >
-          {chatContent}
-        </KeyboardAvoidingView>
-      ) : (
-        <View
-          style={[styles.container, { paddingBottom: keyboardHeight }]}
-        >
-          {chatContent}
+          <Ionicons name="arrow-back" size={24} color="#1f7aec" />
+        </Pressable>
+        <View style={styles.headerAvatar}>
+          <Text style={styles.headerAvatarText}>{avatar}</Text>
         </View>
-      )}
+        <View style={styles.headerTextWrapper}>
+          <Text style={styles.headerName} numberOfLines={1}>
+            {name}
+          </Text>
+          <Text style={styles.headerSubtitle} numberOfLines={1}>
+            {typing
+              ? `${typing} is typing…`
+              : !wsConnected
+              ? "Reconnecting…"
+              : isSimulated
+              ? "Demo Contact (Auto-reply)"
+              : "Online"}
+          </Text>
+        </View>
+      </View>
+
+      {
+        Platform.OS === "ios" ? (
+          <KeyboardAvoidingView
+            style={styles.container}
+            behavior="padding"
+            keyboardVerticalOffset={Platform.OS === "ios" ? customHeaderHeight : 0}
+          >
+            {chatContent}
+          </KeyboardAvoidingView>
+        ) : (
+          <KeyboardAvoidingView
+            style={styles.container}
+            behavior="padding"
+            keyboardVerticalOffset={Platform.OS === "ios" ? customHeaderHeight : 0}
+          >
+            {chatContent}
+          </KeyboardAvoidingView>
+        )
+      }
 
       {/* Gallery Image Attachment Preview Modal */}
       {pendingImageUri && (
@@ -754,10 +758,20 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: "#f8fafc",
   },
-  headerTitleContainer: {
+  customHeader: {
     flexDirection: "row",
     alignItems: "center",
+    backgroundColor: "#ffffff",
+    paddingHorizontal: 12,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#e2e8f0",
     gap: 10,
+  },
+  headerBackButton: {
+    padding: 4,
+    justifyContent: "center",
+    alignItems: "center",
   },
   headerAvatar: {
     width: 36,
@@ -773,6 +787,7 @@ const styles = StyleSheet.create({
     fontSize: 14,
   },
   headerTextWrapper: {
+    flex: 1,
     justifyContent: "center",
   },
   headerName: {

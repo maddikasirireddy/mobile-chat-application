@@ -164,7 +164,7 @@ app.post("/chats/:id/messages", (req, res) => {
     return res.status(404).json({ error: "Chat not found" });
   }
 
-  const { text, type = "text", imageUrl = null } = req.body;
+  const { text, type = "text", imageUrl = null, clientTempId = null } = req.body;
   if (type === "text" && (!text || !text.trim())) {
     return res.status(400).json({ error: "Message text cannot be empty" });
   }
@@ -172,11 +172,26 @@ app.post("/chats/:id/messages", (req, res) => {
     return res.status(400).json({ error: "Image URL is required for image messages" });
   }
 
-  const message = addMessage(chatId, "me", (text || "").trim(), type, imageUrl);
-  if (req.body.clientTempId) {
-    message.clientTempId = req.body.clientTempId;
+  // Idempotency check for retries
+  if (clientTempId && recentClientTempIds.has(`${chatId}:${clientTempId}`)) {
+    const existing = recentClientTempIds.get(`${chatId}:${clientTempId}`);
+    return res.json({ ok: true, message: existing, deduplicated: true });
   }
-  broadcast({ type: "message", chatId, message });
+
+  const message = addMessage(chatId, "me", (text || "").trim(), type, imageUrl);
+  if (clientTempId) {
+    message.clientTempId = clientTempId;
+    rememberClientTempId(chatId, clientTempId, message);
+  }
+  const chat = getChat(chatId);
+  broadcast({
+    type: "message",
+    chatId,
+    chatName: chat?.name,
+    chatAvatar: chat?.avatar,
+    isSimulated: chat?.isSimulated,
+    message,
+  });
   res.json({ ok: true, message });
 });
 
@@ -245,18 +260,54 @@ function broadcast(payload) {
   }
 }
 
-const REPLIES = [
-  "Okay 👍",
+// ---------- Idempotency & Context-Aware Auto-Reply Helpers ----------
+const recentClientTempIds = new Map();
+
+function rememberClientTempId(chatId, clientTempId, message) {
+  if (!clientTempId) return;
+  const key = `${chatId}:${clientTempId}`;
+  recentClientTempIds.set(key, message);
+  if (recentClientTempIds.size > 500) {
+    const firstKey = recentClientTempIds.keys().next().value;
+    recentClientTempIds.delete(firstKey);
+  }
+}
+
+const FALLBACK_REPLIES = [
   "Sounds good!",
-  "Haha, true!",
-  "On my way.",
-  "Let me check and tell you.",
-  "Can we talk after class?",
-  "Done!",
-  "Sure, send it over.",
-  "I got your message!",
-  "Great, let's catch up soon.",
+  "Got it, thanks for letting me know.",
+  "Let me check and get back to you.",
+  "Great, let's catch up soon!",
 ];
+
+function generateSmartReply(text = "", messageType = "text") {
+  if (messageType === "image") {
+    return "Nice photo! Thanks for sharing.";
+  }
+  const lower = text.toLowerCase();
+  if (/^(hi|hey|hello|yo|good morning|good evening)\b/.test(lower)) {
+    return "Hey! How is your day going?";
+  }
+  if (lower.includes("how are you")) {
+    return "I'm doing great, thanks! How about you?";
+  }
+  if (lower.includes("thank")) {
+    return "You're welcome! Anytime.";
+  }
+  if (lower.includes("meet") || lower.includes("class") || lower.includes("time") || lower.includes("when")) {
+    return "Let's catch up right after class!";
+  }
+  if (lower.includes("photo") || lower.includes("pic") || lower.includes("image")) {
+    return "Sure, send it over!";
+  }
+  if (lower.includes("ok") || lower.includes("okay") || lower.includes("cool") || lower.includes("sure")) {
+    return "Awesome 👍";
+  }
+  if (lower.includes("?")) {
+    return "Good question — let me check and tell you shortly.";
+  }
+  return FALLBACK_REPLIES[Math.floor(Math.random() * FALLBACK_REPLIES.length)];
+}
 
 wss.on("connection", (socket) => {
   socket.send(JSON.stringify({ type: "hello", message: "Connected to Messenger chat server" }));
@@ -284,21 +335,47 @@ wss.on("connection", (socket) => {
       const messageType = msg.messageType || "text";
       const text = String(msg.text ?? "").trim();
       const imageUrl = msg.imageUrl || null;
+      const clientTempId = msg.clientTempId || null;
 
       if (messageType === "text" && !text) return;
       if (messageType === "image" && !imageUrl) return;
 
+      const chat = getChat(chatId);
+
+      // Idempotency check: if this clientTempId was already persisted, re-broadcast ACK without duplicating
+      if (clientTempId && recentClientTempIds.has(`${chatId}:${clientTempId}`)) {
+        const existing = recentClientTempIds.get(`${chatId}:${clientTempId}`);
+        socket.send(
+          JSON.stringify({
+            type: "message",
+            chatId,
+            chatName: chat?.name,
+            chatAvatar: chat?.avatar,
+            isSimulated: chat?.isSimulated,
+            message: existing,
+          })
+        );
+        return;
+      }
+
       // 1. Save sender message
       const message = addMessage(chatId, "me", text, messageType, imageUrl);
-      if (msg.clientTempId) {
-        message.clientTempId = msg.clientTempId;
+      if (clientTempId) {
+        message.clientTempId = clientTempId;
+        rememberClientTempId(chatId, clientTempId, message);
       }
       // 2. Broadcast to all clients
-      broadcast({ type: "message", chatId, message });
+      broadcast({
+        type: "message",
+        chatId,
+        chatName: chat?.name,
+        chatAvatar: chat?.avatar,
+        isSimulated: chat?.isSimulated,
+        message,
+      });
 
       // 3. Simulated reply from demo contacts
       if (AUTO_REPLY) {
-        const chat = getChat(chatId);
         const from = chat.name.split(" ")[0];
 
         // Broadcast typing indicator after 600ms
@@ -306,15 +383,27 @@ wss.on("connection", (socket) => {
 
         // Send simulated reply after 1800ms
         setTimeout(async () => {
-          const replyText = REPLIES[Math.floor(Math.random() * REPLIES.length)];
+          const replyText = generateSmartReply(text, messageType);
           const reply = addMessage(chatId, from, replyText, "text", null);
-          broadcast({ type: "message", chatId, message: reply });
+          broadcast({
+            type: "message",
+            chatId,
+            chatName: chat.name,
+            chatAvatar: chat.avatar,
+            isSimulated: chat.isSimulated,
+            message: reply,
+          });
 
           // Trigger push notification to user's phone for simulated reply
           await sendPushNotification({
             title: chat.name,
             body: replyText,
-            data: { chatId: String(chatId), name: chat.name },
+            data: {
+              chatId: String(chatId),
+              name: chat.name,
+              avatar: chat.avatar,
+              isSimulated: chat.isSimulated,
+            },
           });
         }, 1800);
       }

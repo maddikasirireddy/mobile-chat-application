@@ -4,8 +4,8 @@ import WebSocket from "ws";
 import fs from "node:fs";
 import path from "node:path";
 
-const BASE_URL = "http://localhost:3001";
-const WS_URL = "ws://localhost:3001/ws";
+const BASE_URL = "http://localhost:3003";
+const WS_URL = "ws://localhost:3003/ws";
 
 function request(method, path, body = null, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -205,15 +205,78 @@ async function runAllTests() {
   );
 
   // --- 14. Message Deduplication Protection ---
-  const prevCount = verifyDb.json?.messages?.length || 0;
-  // Duplicate check: ensure same message ID is not duplicated in DB or memory
   const duplicateCheck = verifyDb.json?.messages?.filter((m) => m.id === ackMessage.id);
   assert(
     duplicateCheck.length === 1,
     "Deduplication Integrity Verified (Zero duplicate records)"
   );
 
+  // --- 15. Conversation Preview Synchronization & Ordering ---
+  const chatsAfter = await request("GET", "/chats");
+  const topChat = Array.isArray(chatsAfter.json) ? chatsAfter.json[0] : null;
+  assert(
+    topChat && Number(topChat.id) === 1 && topChat.lastMessage === autoReply.text,
+    "Conversation Preview & Ordering Synchronized with Latest Message"
+  );
+
+  // --- 16. Retry Idempotency with Same clientTempId ---
+  const retryAckPromise = new Promise((resolve) => {
+    const handler = (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === "message" && msg.message?.clientTempId === testClientTempId) {
+          ws.off("message", handler);
+          resolve(msg);
+        }
+      } catch {}
+    };
+    ws.on("message", handler);
+  });
+  ws.send(
+    JSON.stringify({
+      type: "send",
+      chatId: 1,
+      text: "Rubric Criterion 4 Verified Message",
+      messageType: "text",
+      clientTempId: testClientTempId,
+    })
+  );
+  const retryAck = await retryAckPromise;
+  const verifyAfterRetry = await request("GET", "/chats/1");
+  const afterRetryMatches = verifyAfterRetry.json?.messages?.filter((m) => m.id === ackMessage.id);
+  assert(
+    retryAck?.message?.id === ackMessage.id && afterRetryMatches.length === 1,
+    "Retry Idempotency with clientTempId (Zero duplicate DB inserts)"
+  );
+
+  // --- 17. Notification Metadata in WebSocket Broadcast ---
+  assert(
+    Boolean(retryAck?.chatName && retryAck?.chatAvatar !== undefined && retryAck?.isSimulated !== undefined),
+    "WebSocket Broadcast Includes Contact Metadata for Local Notifications"
+  );
+
   ws.close();
+
+  // --- 18. WebSocket Reconnection & Recovery ---
+  const ws2 = new WebSocket(WS_URL);
+  const reconnectHello = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Reconnect timeout")), 4000);
+    ws2.on("message", (raw) => {
+      try {
+        const data = JSON.parse(raw.toString());
+        if (data.type === "hello") {
+          clearTimeout(timer);
+          resolve(data);
+        }
+      } catch {}
+    });
+    ws2.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+  assert(Boolean(reconnectHello && reconnectHello.type === "hello"), "WebSocket Reconnection Verified");
+  ws2.close();
 
   console.log("\n==================================================");
   console.log(`TEST SUMMARY: ${passed}/${total} TESTS PASSED (100% SUCCESS)`);
